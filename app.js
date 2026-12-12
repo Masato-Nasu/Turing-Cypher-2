@@ -144,13 +144,14 @@
     if (bytesEqual(bytes.slice(0,6), MIXED_MAGIC)) return parseMixedPackage(bytes);
     if (!bytesEqual(bytes.slice(0,6), PLAIN_MAGIC)) throw new Error('Plain package magic does not match.');
     const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-    const type = bytes[7]; const payloadLen = getU32(view, 8); const nameLen = getU16(view, 12); const mimeLen = getU16(view, 14); const hash = bytes.slice(16,48);
+    const type = bytes[7]; if(bytes[6]!==1||![TYPE_TEXT,TYPE_URL,TYPE_FILE].includes(type))throw Error('Unsupported package type or version.'); const payloadLen = getU32(view, 8); const nameLen = getU16(view, 12); const mimeLen = getU16(view, 14); const hash = bytes.slice(16,48);
     let off = 48; const need = off + nameLen + mimeLen + payloadLen; if (need !== bytes.length) throw new Error('Plain package length does not match.');
     const name = dec.decode(bytes.slice(off, off+nameLen)); off += nameLen; const mime = dec.decode(bytes.slice(off, off+mimeLen)); off += mimeLen; const payload = bytes.slice(off, off+payloadLen);
     if (!bytesEqual(hash, await sha256(payload))) throw new Error('Payload SHA-256 verification failed.');
     return { kind: 'plain', type, name, mime, payload };
   }
   async function parseMixedPackage(bytes) {
+    if(bytes.length<51||bytes[6]!==1)throw Error('Unsupported mixed package header.');
     const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
     const textLen = getU32(view, 7); const fileLen = getU32(view, 11); const nameLen = getU16(view, 15); const mimeLen = getU16(view, 17); const hash = bytes.slice(19,51);
     let off = 51; const need = off + textLen + nameLen + mimeLen + fileLen; if (need !== bytes.length) throw new Error('Mixed package length does not match.');
@@ -454,21 +455,40 @@
   function triggerDownload(blob, filename) { const a=document.createElement('a'); const url=URL.createObjectURL(blob); a.href=url; a.download=filename; document.body.appendChild(a); a.click(); a.remove(); setTimeout(()=>URL.revokeObjectURL(url),2000); }
   async function blobToBytes(blob){ return new Uint8Array(await blob.arrayBuffer()); }
 
-  async function readImageFileToCanvas(file) { const bitmap=await createImageBitmap(file); const canvas=document.createElement('canvas'); canvas.width=bitmap.width; canvas.height=bitmap.height; const ctx=canvas.getContext('2d',{willReadFrequently:true}); ctx.drawImage(bitmap,0,0); bitmap.close && bitmap.close(); return canvas; }
+  async function readImageFileToCanvas(file) { const bitmap=await createImageBitmap(file); try { if(bitmap.width!==bitmap.height||!SIZE_OPTIONS.includes(bitmap.width))throw Error('Unsupported organic page dimensions'); const canvas=document.createElement('canvas'); canvas.width=bitmap.width; canvas.height=bitmap.height; const ctx=canvas.getContext('2d',{willReadFrequently:true}); ctx.drawImage(bitmap,0,0); return canvas; } finally { bitmap.close?.(); } }
   async function readPages() {
+    clearRecoveredContent();
     try { const pass=$('readPass').value; if(!pass) throw new Error(t('passEmpty')); const files=Array.from($('readFiles').files || []); if(!files.length) throw new Error(t('choosePng')); files.sort((a,b)=>a.name.localeCompare(b.name)); setStatus(ui.readStatus,t('reading')); const chunks=[]; let size=null;
       for(let i=0;i<files.length;i++){ setStatus(ui.readStatus,t('readProgress',{i:i+1,total:files.length})); const canvas=await readImageFileToCanvas(files[i]); if(size===null) size=canvas.width; if(canvas.width!==size||canvas.height!==size) throw new Error('All pages must have the same square size.'); chunks.push(decodeChunkFromCanvas(canvas,pass,i)); await new Promise(r=>setTimeout(r,10)); }
       setStatus(ui.readStatus,t('decrypting')); const bundle=concatBytes(chunks); const plain=await decryptFixedCapacity(bundle,pass); const parsed=await parsePlainPackage(plain); await renderReadResult(parsed); setStatus(ui.readStatus,t('readPassStatus',{bytes:plain.length,pages:files.length}),'ok');
-    } catch(e){ console.error(e); setStatus(ui.readStatus,e.message || String(e),'err'); ui.readResult.classList.add('hidden'); }
+    } catch(e){ console.error(e); setStatus(ui.readStatus,e.message || String(e),'err'); clearRecoveredContent(); }
+  }
+
+  // Recovered payloads are untrusted even when their encryption verifies.
+  const recoveredObjectURLs = new Set();
+  function clearRecoveredContent() {
+    for (const url of recoveredObjectURLs) URL.revokeObjectURL(url);
+    recoveredObjectURLs.clear();
+    ui.readResult.replaceChildren();
+    ui.readResult.classList.add('hidden');
+  }
+  function safeRecoveredURL(text) {
+    try {
+      const url = new URL(text);
+      return ['http:','https:'].includes(url.protocol) && !url.username && !url.password ? url.href : null;
+    } catch { return null; }
+  }
+  function safePreviewMime(mime) {
+    return ['image/png','image/jpeg','image/webp','image/gif','image/avif','image/bmp'].includes(String(mime).toLowerCase());
   }
 
   async function renderReadResult(payload) {
-    ui.readResult.innerHTML=''; ui.readResult.classList.remove('hidden');
+    clearRecoveredContent(); ui.readResult.classList.remove('hidden');
     if(payload.kind==='mixed') { const h=document.createElement('h3'); h.textContent=t('recoveredImageTextFile'); ui.readResult.appendChild(h); if(payload.text){ const pre=document.createElement('div'); pre.className='decoded-text-box'; pre.textContent=payload.text; ui.readResult.appendChild(pre); } addFileDownload(payload.fileBytes,payload.fileName,payload.fileMime); return; }
-    if(payload.type===TYPE_TEXT || payload.type===TYPE_URL){ const h=document.createElement('h3'); h.textContent=payload.type===TYPE_URL?t('recoveredUrl'):t('recoveredText'); ui.readResult.appendChild(h); const text=dec.decode(payload.payload); const pre=document.createElement('div'); pre.className='decoded-text-box'; pre.textContent=text; ui.readResult.appendChild(pre); const copy=document.createElement('button'); copy.type='button'; copy.className='copy-text-btn'; copy.textContent=t('copyText'); copy.addEventListener('click',async()=>{ try{ await navigator.clipboard.writeText(text); copy.textContent=t('copied'); }catch{ copy.textContent=t('copyFailed'); } setTimeout(()=>copy.textContent=t('copyText'),1200); }); ui.readResult.appendChild(copy); if(payload.type===TYPE_URL){ const a=document.createElement('a'); a.className='download'; a.href=text; a.target='_blank'; a.rel='noopener'; a.textContent=t('openUrl'); ui.readResult.appendChild(document.createElement('br')); ui.readResult.appendChild(a); } return; }
+    if(payload.type===TYPE_TEXT || payload.type===TYPE_URL){ const h=document.createElement('h3'); h.textContent=payload.type===TYPE_URL?t('recoveredUrl'):t('recoveredText'); ui.readResult.appendChild(h); const text=dec.decode(payload.payload); const pre=document.createElement('div'); pre.className='decoded-text-box'; pre.textContent=text; ui.readResult.appendChild(pre); const copy=document.createElement('button'); copy.type='button'; copy.className='copy-text-btn'; copy.textContent=t('copyText'); copy.addEventListener('click',async()=>{ try{ await navigator.clipboard.writeText(text); copy.textContent=t('copied'); }catch{ copy.textContent=t('copyFailed'); } setTimeout(()=>copy.textContent=t('copyText'),1200); }); ui.readResult.appendChild(copy); if(payload.type===TYPE_URL && safeRecoveredURL(text)){ const a=document.createElement('a'); a.className='download'; a.href=safeRecoveredURL(text); a.target='_blank'; a.rel='noopener noreferrer'; a.textContent=t('openUrl'); ui.readResult.appendChild(document.createElement('br')); ui.readResult.appendChild(a); } return; }
     const h=document.createElement('h3'); h.textContent=t('recoveredFile'); ui.readResult.appendChild(h); addFileDownload(payload.payload,payload.name,payload.mime);
   }
-  function addFileDownload(bytes,name,mime){ const p=document.createElement('p'); p.textContent=t('fileInfo',{name,mime,bytes:bytes.length}); ui.readResult.appendChild(p); const blob=new Blob([bytes],{type:mime||'application/octet-stream'}); const a=document.createElement('a'); a.href=URL.createObjectURL(blob); a.download=name||'payload.bin'; a.className='download'; a.textContent=t('saveRecoveredFile'); ui.readResult.appendChild(a); if((mime||'').startsWith('image/')){ const wrap=document.createElement('div'); wrap.className='recovered-preview'; const img=document.createElement('img'); img.src=a.href; wrap.appendChild(img); ui.readResult.appendChild(wrap); } }
+  function addFileDownload(bytes,name,mime){ const p=document.createElement('p'); p.textContent=t('fileInfo',{name,mime,bytes:bytes.length}); ui.readResult.appendChild(p); const blob=new Blob([bytes],{type:safePreviewMime(mime)?mime:'application/octet-stream'}); const a=document.createElement('a'); a.href=URL.createObjectURL(blob); recoveredObjectURLs.add(a.href); a.download=safeName(name); a.className='download'; a.textContent=t('saveRecoveredFile'); ui.readResult.appendChild(a); if(safePreviewMime(mime)){ const wrap=document.createElement('div'); wrap.className='recovered-preview'; const img=document.createElement('img'); img.src=a.href; wrap.appendChild(img); ui.readResult.appendChild(wrap); } }
 
   function zipDosTimeDate(date=new Date()){ let time=((date.getHours()&31)<<11)|((date.getMinutes()&63)<<5)|((Math.floor(date.getSeconds()/2))&31); let d=Math.max(1980,date.getFullYear()); let z=(((d-1980)&127)<<9)|(((date.getMonth()+1)&15)<<5)|(date.getDate()&31); return {time,date:z}; }
   function putZipU16(a,o,n){ a[o]=n&255; a[o+1]=(n>>>8)&255; } function putZipU32(a,o,n){ a[o]=n&255; a[o+1]=(n>>>8)&255; a[o+2]=(n>>>16)&255; a[o+3]=(n>>>24)&255; }
@@ -502,6 +522,7 @@
   function setMode(m){ mode=m; document.querySelectorAll('.seg').forEach(b=>b.classList.toggle('active',b.dataset.mode===m)); $('textBox').classList.toggle('hidden',m!=='text'); $('urlBox').classList.toggle('hidden',m!=='url'); $('fileBox').classList.toggle('hidden',m!=='file'); }
   document.querySelectorAll('.seg').forEach(btn=>btn.addEventListener('click',()=>setMode(btn.dataset.mode)));
   $('langJa')?.addEventListener('click',()=>{lang='ja';localStorage.setItem('tc_lang',lang);applyLanguage();}); $('langEn')?.addEventListener('click',()=>{lang='en';localStorage.setItem('tc_lang',lang);applyLanguage();});
+  window.addEventListener('pagehide',clearRecoveredContent);
   ui.makeBtn.addEventListener('click',makeCypher); ui.readBtn.addEventListener('click',readPages); ui.downloadAllBtn.addEventListener('click',saveAllPages); ui.selfCheckBtn.addEventListener('click',selfCheck); ui.clearBtn.addEventListener('click',()=>{currentBuild=null;ui.outputPanel.classList.add('hidden');ui.previewWrap.innerHTML='';ui.pageList.innerHTML='';setStatus(ui.makeStatus,'');});
   applyLanguage(); setMode('text');
 })();
